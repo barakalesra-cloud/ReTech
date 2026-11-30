@@ -19,18 +19,87 @@ $statusError = "";
 if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["update_status"])) {
     if ($userRole === "admin" || $userRole === "collector") {
         $requestId = (int) ($_POST["request_id"] ?? 0);
-        $newStatus = trim($_POST["status"] ?? "");
+        $newStatus = strtolower(trim($_POST["status"] ?? ""));
         $allowedStatuses = ["pending", "scheduled", "completed"];
 
         if ($requestId > 0 && in_array($newStatus, $allowedStatuses, true)) {
-            $updStmt = $conn->prepare("UPDATE collection_requests SET status = ? WHERE request_id = ?");
-            $updStmt->bind_param("si", $newStatus, $requestId);
-            if ($updStmt->execute()) {
-                $statusMessage = "Request #{$requestId} updated to '{$newStatus}'.";
-            } else {
-                $statusError = "Could not update request status.";
+            $conn->begin_transaction();
+            try {
+                // Fetch current status, generator_id, and item quantity before updating
+                $lookupStmt = $conn->prepare(
+                    "SELECT cr.status, cr.generator_id, COALESCE(ei.quantity, 1) AS qty
+                     FROM collection_requests cr
+                     LEFT JOIN ewaste_items ei ON cr.item_id = ei.item_id
+                     WHERE cr.request_id = ?
+                     FOR UPDATE"
+                );
+                $lookupStmt->bind_param("i", $requestId);
+                $lookupStmt->execute();
+                $reqRow = $lookupStmt->get_result()->fetch_assoc();
+                $lookupStmt->close();
+
+                if (!$reqRow) {
+                    throw new Exception("Collection request not found.");
+                }
+
+                $oldStatus = strtolower(trim($reqRow["status"] ?? "pending"));
+                $generatorId = (int) ($reqRow["generator_id"] ?? 0);
+                $qty = max(1, (int) ($reqRow["qty"] ?? 1));
+
+                $updStmt = $conn->prepare("UPDATE collection_requests SET status = ? WHERE request_id = ?");
+                $updStmt->bind_param("si", $newStatus, $requestId);
+                $updStmt->execute();
+                $updStmt->close();
+
+                // Record assignment in collection_assignments when a collector schedules or completes a pickup
+                $assignmentMsg = "";
+                if ($userRole === "collector" && in_array($newStatus, ["scheduled", "completed"], true)) {
+                    $chkAssign = $conn->prepare(
+                        "SELECT assignment_id FROM collection_assignments WHERE request_id = ? AND collector_id = ? LIMIT 1"
+                    );
+                    $chkAssign->bind_param("ii", $requestId, $userId);
+                    $chkAssign->execute();
+                    $existingAssign = $chkAssign->get_result()->fetch_assoc();
+                    $chkAssign->close();
+
+                    $noteText = "Status updated to '{$newStatus}' by collector #{$userId}";
+                    if ($existingAssign) {
+                        $assignId = (int) $existingAssign["assignment_id"];
+                        $updAssign = $conn->prepare(
+                            "UPDATE collection_assignments SET scheduled_date = NOW(), notes = ? WHERE assignment_id = ?"
+                        );
+                        $updAssign->bind_param("si", $noteText, $assignId);
+                        $updAssign->execute();
+                        $updAssign->close();
+                    } else {
+                        $insAssign = $conn->prepare(
+                            "INSERT INTO collection_assignments (request_id, collector_id, scheduled_date, notes) VALUES (?, ?, NOW(), ?)"
+                        );
+                        $insAssign->bind_param("iis", $requestId, $userId, $noteText);
+                        $insAssign->execute();
+                        $insAssign->close();
+                    }
+                    $assignmentMsg = " [Assigned to collector #{$userId}]";
+                }
+
+                $pointsAwardedMsg = "";
+                // Award points only when transitioning INTO 'completed' for the first time
+                if ($newStatus === "completed" && $oldStatus !== "completed" && $generatorId > 0) {
+                    $pointsToAdd = $qty * 10;
+                    $eventLabel = "Completed collection request #{$requestId}";
+                    $rewStmt = $conn->prepare("INSERT INTO rewards (user_id, event, points, date) VALUES (?, ?, ?, NOW())");
+                    $rewStmt->bind_param("isi", $generatorId, $eventLabel, $pointsToAdd);
+                    $rewStmt->execute();
+                    $rewStmt->close();
+                    $pointsAwardedMsg = " (+{$pointsToAdd} reward points credited to generator #{$generatorId})";
+                }
+
+                $conn->commit();
+                $statusMessage = "Request #{$requestId} updated to '{$newStatus}'{$assignmentMsg}{$pointsAwardedMsg}.";
+            } catch (Exception $e) {
+                $conn->rollback();
+                $statusError = "Could not update request status: " . $e->getMessage();
             }
-            $updStmt->close();
         } else {
             $statusError = "Invalid request ID or status selected.";
         }
@@ -50,16 +119,21 @@ $itemStmt->execute();
 $itemCount = (int) ($itemStmt->get_result()->fetch_assoc()["total"] ?? 0);
 $itemStmt->close();
 
-// Sum reward points for this user (or total points across system for admin)
+// 3rd KPI Card metric based on role
 if ($userRole === "admin") {
-    $rewardStmt = $conn->prepare("SELECT COALESCE(SUM(points), 0) AS total_points FROM rewards");
+    $metricStmt = $conn->prepare("SELECT COALESCE(SUM(points), 0) AS total_val FROM rewards");
+    $thirdCardTitle = "Total System Points";
+} elseif ($userRole === "collector") {
+    $metricStmt = $conn->prepare("SELECT COUNT(*) AS total_val FROM collection_requests WHERE LOWER(status) = 'completed'");
+    $thirdCardTitle = "Completed Pickups";
 } else {
-    $rewardStmt = $conn->prepare("SELECT COALESCE(SUM(points), 0) AS total_points FROM rewards WHERE user_id = ?");
-    $rewardStmt->bind_param("i", $userId);
+    $metricStmt = $conn->prepare("SELECT COALESCE(SUM(points), 0) AS total_val FROM rewards WHERE user_id = ?");
+    $metricStmt->bind_param("i", $userId);
+    $thirdCardTitle = "Reward Points";
 }
-$rewardStmt->execute();
-$rewardPoints = (int) ($rewardStmt->get_result()->fetch_assoc()["total_points"] ?? 0);
-$rewardStmt->close();
+$metricStmt->execute();
+$thirdCardValue = (int) ($metricStmt->get_result()->fetch_assoc()["total_val"] ?? 0);
+$metricStmt->close();
 
 // Count pending requests for operational summary
 if ($userRole === "generator") {
@@ -154,8 +228,8 @@ $reqStmt->close();
             </div>
 
             <div class="image-card" style="padding: 1rem;">
-                <h3><?php echo $userRole === "admin" ? "Total System Points" : "Reward Points"; ?></h3>
-                <p style="font-size: 1.5rem; font-weight: 700; padding: 0;"><?php echo $rewardPoints; ?></p>
+                <h3><?php echo htmlspecialchars($thirdCardTitle); ?></h3>
+                <p style="font-size: 1.5rem; font-weight: 700; padding: 0;"><?php echo $thirdCardValue; ?></p>
             </div>
         </section>
 
